@@ -14,7 +14,9 @@
   "global_req_halls": [
     "SHR 09",
     "SHR 102",
-    "SHR 104"
+    "SHR 104",
+    "SHR 103",
+    "SHR 111"
   ],
   "global_req_shubas": [],
   "preset_all": true,
