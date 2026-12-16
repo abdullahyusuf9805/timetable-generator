@@ -11,7 +11,9 @@
   "global_ban_shubas": [],
   "global_exceptions": "",
   "global_included": "",
-  "global_req_halls": [],
+  "global_req_halls": [
+    "SHR 424"
+  ],
   "global_req_shubas": [],
   "preset_all": false,
   "preset_evening": false,
