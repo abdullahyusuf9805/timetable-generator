@@ -557,18 +557,23 @@ def submit_captcha_and_scrape(username, password, captcha_val):
         soup_enrolled = BeautifulSoup(driver.page_source, "html.parser")
         
         enrolled_tbody = None
-        for tbody in soup_enrolled.find_all("tbody"):
+        for tbody in reversed(soup_enrolled.find_all("tbody")):
             if tbody.find(id=lambda x: x and "dataTblMessages" in x):
                 continue
-            first_tr = tbody.find("tr", class_=lambda c: c in ["ROW1", "ROW2"])
-            if first_tr and len(first_tr.find_all("td", recursive=False)) >= 4:
+            direct_rows = tbody.find_all("tr", recursive=False)
+            if any(
+                tr.has_attr("class")
+                and any(c in ["ROW1", "ROW2"] for c in tr["class"])
+                and len(tr.find_all("td", recursive=False)) >= 4
+                for tr in direct_rows
+            ):
                 enrolled_tbody = tbody
                 break
                 
         enrolled_ids = []
         if enrolled_tbody:
-            for tr in enrolled_tbody.find_all("tr", class_=lambda c: c in ["ROW1", "ROW2"]):
-                cols = tr.find_all("td")
+            for tr in enrolled_tbody.find_all("tr", class_=lambda c: c in ["ROW1", "ROW2"], recursive=False):
+                cols = tr.find_all("td", recursive=False)
                 if len(cols) >= 4:
                     shuba = cols[3].text.strip()
                     if shuba.isdigit():
@@ -589,21 +594,31 @@ def submit_captcha_and_scrape(username, password, captcha_val):
         time.sleep(5)
         
         soup = BeautifulSoup(driver.page_source, "html.parser")
-        target_tbody = None
-        
-        # Match the timetable tbody by the hidden :section inputs used in parse_html_to_dataframe
-        for tbody in soup.find_all("tbody"):
-            if tbody.find("input", id=lambda x: x and x.endswith(":section")):
-                target_tbody = tbody
-                break
 
-        # Fallback: skip message tables and require a 7+ column course row
+        # Remove the motivational/alert messages table before searching
+        for msg_el in soup.find_all(id=lambda x: x and "dataTblMessages" in x):
+            if msg_el.parent is None:
+                continue
+            msg_table = msg_el.find_parent("table")
+            if msg_table and not msg_table.find("input", id=lambda x: x and x.endswith(":section")):
+                msg_table.decompose()
+
+        target_tbody = None
+
+        # Walk up from an actual :section input to its innermost 7+ column <tbody>
+        section_input_tag = soup.find("input", id=lambda x: x and x.endswith(":section"))
+        if section_input_tag:
+            for parent_tbody in section_input_tag.find_parents("tbody"):
+                direct_rows = parent_tbody.find_all("tr", recursive=False)
+                if any(len(tr.find_all("td", recursive=False)) >= 7 for tr in direct_rows):
+                    target_tbody = parent_tbody
+                    break
+
+        # Fallback: inspect innermost <tbody> tags first
         if target_tbody is None:
-            for tbody in soup.find_all("tbody"):
-                if tbody.find(id=lambda x: x and "dataTblMessages" in x):
-                    continue
-                first_tr = tbody.find("tr", class_=lambda c: c in ["ROW1", "ROW2"])
-                if first_tr and len(first_tr.find_all("td", recursive=False)) >= 7:
+            for tbody in reversed(soup.find_all("tbody")):
+                direct_rows = tbody.find_all("tr", recursive=False)
+                if any(len(tr.find_all("td", recursive=False)) >= 7 for tr in direct_rows):
                     target_tbody = tbody
                     break
                 
@@ -625,14 +640,10 @@ def parse_html_to_dataframe(html_content):
 
     rows = soup.find_all("tr")
     for row in rows:
-        cols = row.find_all("td")
+        # Inspect direct <td> children only so outer wrapper rows are skipped
+        cols = row.find_all("td", recursive=False)
         if not cols or len(cols) < 7:
             continue
-
-        code = cols[0].text.strip()
-        name = cols[1].text.strip()
-        course_id = cols[2].text.strip()
-        status = cols[5].text.strip()
 
         instructor_input = cols[6].find(
             "input", id=lambda x: x and x.endswith(":instructor")
@@ -640,6 +651,15 @@ def parse_html_to_dataframe(html_content):
         section_input = cols[6].find(
             "input", id=lambda x: x and x.endswith(":section")
         )
+
+        # Ignore message banners, headers, and popup tables
+        if not instructor_input and not section_input:
+            continue
+
+        code = cols[0].text.strip()
+        name = cols[1].text.strip()
+        course_id = cols[2].text.strip()
+        status = cols[5].text.strip()
 
         raw_instructor = (
             instructor_input["value"].strip() if instructor_input else ""
@@ -704,6 +724,7 @@ def push_to_github(repo, file_path, content, commit_message):
         repo.update_file(contents.path, commit_message, content, contents.sha)
     except Exception:
         repo.create_file(file_path, commit_message, content)
+
 
 # ==========================================
 # 5. SIDEBAR - FETCH PORTAL DATA (CONTAINER)
@@ -787,23 +808,27 @@ with st.sidebar.container(border=True):
                             st.session_state.portal_pass, 
                             user_captcha
                         )
+
+                        # Guard: prevent overwriting data.html if no valid courses were scraped
+                        if parse_html_to_dataframe(raw_live_html).empty:
+                            raise Exception("Scraped table had no valid courses. Existing data.html was not overwritten.")
+
                         st.session_state.live_html_data = raw_live_html
                         st.session_state.auto_enrolled = auto_enrolled
                         
                         with open("data.html", "w", encoding="utf-8") as f:
-                            f.write(f"<!-- STUDENT_ID: {st.session_state.portal_user} -->\n")
                             f.write(raw_live_html)
-                            
+
+                        enrolled_to_save = f"<!-- STUDENT_ID: {st.session_state.portal_user} -->\n{raw_enrolled_html}"
                         with open("enrolled.html", "w", encoding="utf-8") as f:
-                            f.write(f"<!-- STUDENT_ID: {st.session_state.portal_user} -->\n")
-                            f.write(raw_enrolled_html)
+                            f.write(enrolled_to_save)
                             
                         if "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
                             try:
                                 g = Github(st.secrets["GITHUB_TOKEN"])
                                 repo = g.get_repo(st.secrets["GITHUB_REPO"])
                                 push_to_github(repo, "data.html", raw_live_html, "Bot synced timetable <tbody>")
-                                push_to_github(repo, "enrolled.html", raw_enrolled_html, "Bot synced enrolled classes <tbody>")
+                                push_to_github(repo, "enrolled.html", enrolled_to_save, "Bot synced enrolled classes <tbody>")
                                 st.success("✅ Synced and pushed both files to GitHub!")
                             except Exception as github_e:
                                 st.warning(f"Saved locally, but GitHub push failed: {github_e}")
@@ -822,7 +847,6 @@ with st.sidebar.container(border=True):
                             st.session_state.live_driver = None
                         st.session_state.waiting_for_captcha = False
                         st.stop()
-
 
 # ==========================================
 # 6. READ SCRAPED DATA (CRITICAL)
@@ -1229,7 +1253,7 @@ with st.sidebar.expander("⚙️ Filter By Availability", expanded=st.session_st
         with open("enrolled.html", "r", encoding="utf-8") as f:
             soup_enc = BeautifulSoup(f.read(), "html.parser")
             for tr in soup_enc.find_all("tr", class_=lambda c: c in ["ROW1", "ROW2"]):
-                cols = tr.find_all("td")
+                cols = tr.find_all("td", recursive=False)
                 if len(cols) >= 4:
                     sh = cols[3].text.strip()
                     if sh.isdigit():
@@ -1258,6 +1282,7 @@ with st.sidebar.expander("⚙️ Filter By Availability", expanded=st.session_st
             valid_blocks_df = valid_blocks_df[final_mask]
         else:
             valid_blocks_df = valid_blocks_df.iloc[0:0]
+
 
 # ==========================================
 # 10. GLOBAL HALL & SHUBA RULES (REQUIRE / BAN)
