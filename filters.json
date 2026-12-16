@@ -12,7 +12,8 @@
   "global_exceptions": "",
   "global_included": "",
   "global_req_halls": [
-    "SHR 424"
+    "SHR 424",
+    "SHR 222"
   ],
   "global_req_shubas": [],
   "preset_all": false,
