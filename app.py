@@ -558,8 +558,10 @@ def submit_captcha_and_scrape(username, password, captcha_val):
         
         enrolled_tbody = None
         for tbody in soup_enrolled.find_all("tbody"):
-            first_tr = tbody.find("tr")
-            if first_tr and first_tr.has_attr("class") and len(first_tr["class"]) > 0 and first_tr["class"][0] in ["ROW1", "ROW2"]:
+            if tbody.find(id=lambda x: x and "dataTblMessages" in x):
+                continue
+            first_tr = tbody.find("tr", class_=lambda c: c in ["ROW1", "ROW2"])
+            if first_tr and len(first_tr.find_all("td", recursive=False)) >= 4:
                 enrolled_tbody = tbody
                 break
                 
@@ -589,11 +591,21 @@ def submit_captcha_and_scrape(username, password, captcha_val):
         soup = BeautifulSoup(driver.page_source, "html.parser")
         target_tbody = None
         
+        # Match the timetable tbody by the hidden :section inputs used in parse_html_to_dataframe
         for tbody in soup.find_all("tbody"):
-            first_tr = tbody.find("tr")
-            if first_tr and first_tr.has_attr("class"):
+            if tbody.find("input", id=lambda x: x and x.endswith(":section")):
                 target_tbody = tbody
                 break
+
+        # Fallback: skip message tables and require a 7+ column course row
+        if target_tbody is None:
+            for tbody in soup.find_all("tbody"):
+                if tbody.find(id=lambda x: x and "dataTblMessages" in x):
+                    continue
+                first_tr = tbody.find("tr", class_=lambda c: c in ["ROW1", "ROW2"])
+                if first_tr and len(first_tr.find_all("td", recursive=False)) >= 7:
+                    target_tbody = tbody
+                    break
                 
         if target_tbody is None:
             driver.save_screenshot("error_screenshot.png")
@@ -692,7 +704,6 @@ def push_to_github(repo, file_path, content, commit_message):
         repo.update_file(contents.path, commit_message, content, contents.sha)
     except Exception:
         repo.create_file(file_path, commit_message, content)
-
 
 # ==========================================
 # 5. SIDEBAR - FETCH PORTAL DATA (CONTAINER)
