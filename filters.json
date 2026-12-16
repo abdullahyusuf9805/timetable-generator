@@ -14,7 +14,9 @@
   "global_req_halls": [
     "SHR 424",
     "SHR 222",
-    "SHR 230"
+    "SHR 230",
+    "SHR 324",
+    "SHR 423"
   ],
   "global_req_shubas": [],
   "preset_all": false,
