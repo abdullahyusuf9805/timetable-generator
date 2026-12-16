@@ -12,7 +12,9 @@
   "global_exceptions": "",
   "global_included": "",
   "global_req_halls": [
-    "SHR 09"
+    "SHR 09",
+    "SHR 102",
+    "SHR 104"
   ],
   "global_req_shubas": [],
   "preset_all": true,
