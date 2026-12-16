@@ -190,10 +190,16 @@ if "live_html_data" not in st.session_state:
     st.session_state.live_html_data = None
 if "waiting_for_captcha" not in st.session_state:
     st.session_state.waiting_for_captcha = False
+if "sso_logged_in" not in st.session_state:
+    st.session_state.sso_logged_in = False
+if "portal_user" not in st.session_state:
+    st.session_state.portal_user = ""
 if "live_driver" not in st.session_state:
     st.session_state.live_driver = None
 if "captcha_img_bytes" not in st.session_state:
     st.session_state.captcha_img_bytes = None
+if "sync_notice" not in st.session_state:
+    st.session_state.sync_notice = None
 
 # ==========================================
 # 3. GET SYNC TIME FOR UI
@@ -466,7 +472,37 @@ st.markdown(
 # 4. FUNCTIONS LOGIC
 # ==========================================
 
+class SSOSessionExpiredError(Exception):
+    pass
+
+
+def is_driver_alive(driver):
+    if driver is None:
+        return False
+    try:
+        _ = driver.current_url
+        return True
+    except Exception:
+        return False
+
+
+def close_portal_session():
+    driver = st.session_state.get("live_driver")
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    st.session_state.live_driver = None
+    st.session_state.sso_logged_in = False
+    st.session_state.waiting_for_captcha = False
+    st.session_state.captcha_img_bytes = None
+
+
 def init_browser_and_get_captcha():
+    # Close any previous lingering browser before opening a fresh one
+    close_portal_session()
+
     options = Options()
     options.add_argument('--headless')
     options.add_argument('--disable-gpu')
@@ -474,88 +510,136 @@ def init_browser_and_get_captcha():
     options.add_argument('--disable-dev-shm-usage')
     options.add_argument('--window-size=1920,1080')
     options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-    
+
     options.binary_location = "/usr/bin/chromium"
     service = Service("/usr/bin/chromedriver")
-    
+
     driver = webdriver.Chrome(service=service, options=options)
-    
+
     try:
         driver.get("https://sso.iu.edu.sa")
-        time.sleep(2) 
-        
+        time.sleep(2)
+
         try:
             uni_login_btn = driver.find_element(By.XPATH, "//*[contains(text(), 'الجامعي') or contains(text(), 'Employee')]")
             if uni_login_btn.is_displayed():
                 driver.execute_script("arguments[0].click();", uni_login_btn)
                 time.sleep(1)
-        except:
-            pass 
+        except Exception:
+            pass
 
         try:
             captcha_img_element = driver.find_element(By.XPATH, "//img[contains(translate(@src, 'CAPTCHA', 'captcha'), 'captcha')]")
-        except:
+        except Exception:
             captcha_img_element = driver.find_element(By.XPATH, "(//form//img)[last()]")
-            
+
         img_bytes = captcha_img_element.screenshot_as_png
-        
+
         st.session_state.live_driver = driver
         st.session_state.captcha_img_bytes = img_bytes
         st.session_state.waiting_for_captcha = True
-        
+
     except Exception as e:
         driver.quit()
         raise Exception(f"Failed to initialize login page. {str(e)}")
 
-def submit_captcha_and_scrape(username, password, captcha_val):
+
+def login_sso_with_captcha(username, password, captcha_val):
     driver = st.session_state.live_driver
+    if not is_driver_alive(driver):
+        close_portal_session()
+        raise Exception("Browser session expired before login. Please click Login again.")
+
     try:
         text_inputs = WebDriverWait(driver, 10).until(
             EC.presence_of_all_elements_located((By.XPATH, "//input[@type='text' and not(@type='hidden')]"))
         )
         user_field = text_inputs[0]
-        captcha_input = text_inputs[-1] 
+        captcha_input = text_inputs[-1]
         pass_field = driver.find_element(By.XPATH, "//input[@type='password']")
-        
+
         user_field.clear()
         user_field.send_keys(username)
         pass_field.clear()
         pass_field.send_keys(password)
         captcha_input.clear()
         captcha_input.send_keys(captcha_val)
-        
-        time.sleep(0.5) 
+
+        time.sleep(0.5)
         captcha_input.send_keys(Keys.RETURN)
-        
+
         try:
             WebDriverWait(driver, 15).until(EC.url_contains("Dashboard"))
-        except:
+        except Exception:
             driver.save_screenshot("error_screenshot.png")
             raise Exception("Login rejected! Please check your Student ID, Password, or CAPTCHA.")
-            
+
+        # Keep browser alive on sso.iu.edu.sa for fast 1-click re-syncs
+        st.session_state.portal_user = username
+        st.session_state.sso_logged_in = True
+        st.session_state.waiting_for_captcha = False
+        st.session_state.captcha_img_bytes = None
+
+    except Exception:
+        close_portal_session()
+        raise
+
+
+def scrape_eregister_from_active_sso(username):
+    driver = st.session_state.live_driver
+    if not is_driver_alive(driver):
+        close_portal_session()
+        raise SSOSessionExpiredError("Browser session closed. Please login again.")
+
+    try:
         ksa_time = datetime.utcnow() + timedelta(hours=3)
         time_str = ksa_time.strftime("%d/%m/%Y at %I:%M %p")
-            
+
+        # Jump from parked sso.iu.edu.sa straight into eRegister (auto-auth via SSO cookie)
         driver.get("https://cas.iu.edu.sa/cas/eregister")
-        
-        WebDriverWait(driver, 35).until(
-            EC.url_contains("homeIndex.faces")
-        )
-        
-        electronic_reg_menu = WebDriverWait(driver, 25).until(
+
+        def _eregister_or_login_loaded(drv):
+            url = drv.current_url.lower()
+            if "homeindex.faces" in url:
+                return "eregister"
+            if "sso.iu.edu.sa" in url and "dashboard" not in url:
+                if (
+                    drv.find_elements(By.XPATH, "//input[@type='password']")
+                    or drv.find_elements(By.XPATH, "//*[contains(text(), 'الجامعي') or contains(text(), 'Employee')]")
+                ):
+                    return "login_required"
+            return False
+
+        landing_state = WebDriverWait(driver, 35).until(_eregister_or_login_loaded)
+        if landing_state == "login_required":
+            close_portal_session()
+            raise SSOSessionExpiredError("SSO session expired. Please login again.")
+
+        # 1. Scrape Enrolled Courses
+        electronic_reg_menu = WebDriverWait(driver, 20).until(
             EC.presence_of_element_located((By.XPATH, "//a[contains(., 'التسجيل الإلكتروني') or contains(., 'Electronic')]"))
         )
         driver.execute_script("arguments[0].click();", electronic_reg_menu)
-        time.sleep(1.5) 
 
         enrolled_menu = WebDriverWait(driver, 10).until(
             EC.presence_of_element_located((By.XPATH, "//a[contains(., 'المقررات المسجلة')]"))
         )
         driver.execute_script("arguments[0].click();", enrolled_menu)
-        time.sleep(4) 
-        
+
+        # Wait briefly for enrolled rows (short fallback in case 0 courses are enrolled)
+        try:
+            WebDriverWait(driver, 4).until(
+                lambda d: any(
+                    len(tr.find_elements(By.XPATH, "./td")) >= 4
+                    for tr in d.find_elements(By.CSS_SELECTOR, "tr.ROW1, tr.ROW2")
+                )
+            )
+            time.sleep(0.4)
+        except Exception:
+            time.sleep(1.0)
+
         soup_enrolled = BeautifulSoup(driver.page_source, "html.parser")
-        
+
         enrolled_tbody = None
         for tbody in reversed(soup_enrolled.find_all("tbody")):
             if tbody.find(id=lambda x: x and "dataTblMessages" in x):
@@ -569,7 +653,7 @@ def submit_captcha_and_scrape(username, password, captcha_val):
             ):
                 enrolled_tbody = tbody
                 break
-                
+
         enrolled_ids = []
         if enrolled_tbody:
             for tr in enrolled_tbody.find_all("tr", class_=lambda c: c in ["ROW1", "ROW2"], recursive=False):
@@ -578,21 +662,30 @@ def submit_captcha_and_scrape(username, password, captcha_val):
                     shuba = cols[3].text.strip()
                     if shuba.isdigit():
                         enrolled_ids.append(shuba)
-                        
+
         enrolled_str = ", ".join(enrolled_ids)
         raw_enrolled_html = f"<!-- SYNC_TIME: {time_str} -->\n" + str(enrolled_tbody) if enrolled_tbody else f"<!-- SYNC_TIME: {time_str} -->\n<tbody></tbody>"
 
-        electronic_reg_menu = driver.find_element(By.XPATH, "//a[contains(., 'التسجيل الإلكتروني') or contains(., 'Electronic')]")
+        # 2. Scrape Offered Courses (Course Plan)
+        electronic_reg_menu = WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.XPATH, "//a[contains(., 'التسجيل الإلكتروني') or contains(., 'Electronic')]"))
+        )
         driver.execute_script("arguments[0].click();", electronic_reg_menu)
-        time.sleep(1.5)
 
-        course_plan_menu = WebDriverWait(driver, 25).until(
+        course_plan_menu = WebDriverWait(driver, 20).until(
             EC.presence_of_element_located((By.XPATH, "//a[contains(., 'المقررات المطروحة وفق الخطة') or contains(., 'Course')]"))
         )
         driver.execute_script("arguments[0].click();", course_plan_menu)
-        
-        time.sleep(5)
-        
+
+        # Wait directly for the course table's :section inputs instead of a blind 5s sleep
+        try:
+            WebDriverWait(driver, 15).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "input[id$=':section']"))
+            )
+            time.sleep(0.5)
+        except Exception:
+            time.sleep(2.5)
+
         soup = BeautifulSoup(driver.page_source, "html.parser")
 
         # Remove the motivational/alert messages table before searching
@@ -621,18 +714,22 @@ def submit_captcha_and_scrape(username, password, captcha_val):
                 if any(len(tr.find_all("td", recursive=False)) >= 7 for tr in direct_rows):
                     target_tbody = tbody
                     break
-                
+
         if target_tbody is None:
             driver.save_screenshot("error_screenshot.png")
             raise Exception("Could not find the main timetable <tbody>.")
-            
+
         final_html = f"<!-- SYNC_TIME: {time_str} -->\n<!-- STUDENT_ID: {username} -->\n" + str(target_tbody)
         return final_html, raw_enrolled_html, enrolled_str
-        
+
     finally:
-        driver.quit()
-        st.session_state.live_driver = None
-        st.session_state.waiting_for_captcha = False
+        # Park Chromium back on sso.iu.edu.sa so it stays logged in and ready for the next 1-click sync
+        if st.session_state.get("sso_logged_in") and is_driver_alive(st.session_state.get("live_driver")):
+            try:
+                st.session_state.live_driver.get("https://sso.iu.edu.sa")
+            except Exception:
+                pass
+
 
 def parse_html_to_dataframe(html_content):
     soup = BeautifulSoup(html_content, "html.parser")
@@ -718,6 +815,7 @@ def parse_html_to_dataframe(html_content):
 
     return pd.DataFrame(extracted_rows)
 
+
 def push_to_github(repo, file_path, content, commit_message):
     try:
         contents = repo.get_contents(file_path)
@@ -726,18 +824,102 @@ def push_to_github(repo, file_path, content, commit_message):
         repo.create_file(file_path, commit_message, content)
 
 
+def save_and_push_scraped_data(raw_live_html, raw_enrolled_html, auto_enrolled, student_id):
+    # Guard: prevent overwriting data.html if no valid courses were scraped
+    if parse_html_to_dataframe(raw_live_html).empty:
+        raise Exception("Scraped table had no valid courses. Existing data.html was not overwritten.")
+
+    st.session_state.live_html_data = raw_live_html
+    st.session_state.auto_enrolled = auto_enrolled
+
+    with open("data.html", "w", encoding="utf-8") as f:
+        f.write(raw_live_html)
+
+    enrolled_to_save = f"<!-- STUDENT_ID: {student_id} -->\n{raw_enrolled_html}"
+    with open("enrolled.html", "w", encoding="utf-8") as f:
+        f.write(enrolled_to_save)
+
+    if "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
+        try:
+            g = Github(st.secrets["GITHUB_TOKEN"])
+            repo = g.get_repo(st.secrets["GITHUB_REPO"])
+            push_to_github(repo, "data.html", raw_live_html, "Bot synced timetable <tbody>")
+            push_to_github(repo, "enrolled.html", enrolled_to_save, "Bot synced enrolled classes <tbody>")
+            st.session_state.sync_notice = ("success", "✅ Synced Sucessfully")
+        except Exception as github_e:
+            st.session_state.sync_notice = ("warning", f"Saved Sucessfully: {github_e}")
+    else:
+        st.session_state.sync_notice = ("success", "Saved Successfully!")
+
+    if os.path.exists("error_screenshot.png"):
+        os.remove("error_screenshot.png")
+
 # ==========================================
 # 5. SIDEBAR - FETCH PORTAL DATA (CONTAINER)
 # ==========================================
+if "sso_logged_in" not in st.session_state:
+    st.session_state.sso_logged_in = False
+if "portal_user" not in st.session_state:
+    st.session_state.portal_user = ""
+if "sync_notice" not in st.session_state:
+    st.session_state.sync_notice = None
+
 with st.sidebar.container(border=True):
     st.markdown("### 🌐 Sync Data From Portal")
-    
+
+    # Show status feedback from the previous sync rerun
+    if st.session_state.get("sync_notice"):
+        notice_type, notice_msg = st.session_state.sync_notice
+        if notice_type == "success":
+            st.success(notice_msg)
+        elif notice_type == "warning":
+            st.warning(notice_msg)
+        else:
+            st.error(notice_msg)
+        st.session_state.sync_notice = None
+
+    # Auto-clean flag if Chromium closed/crashed in the background
+    if st.session_state.sso_logged_in and not is_driver_alive(st.session_state.live_driver):
+        close_portal_session()
+
+    # --- PHASE 3: SSO Parked & Active (1-Click Fast Sync) ---
+    if st.session_state.sso_logged_in:
+        st.markdown(
+            f"<p style='color: #75d466; font-size: 13px; padding-bottom: 14px;'>"
+            f" "
+            f"</p>",
+            unsafe_allow_html=True,
+        )
+
+        if st.button("Sync Now", type="primary", use_container_width=True):
+            with st.spinner("Syncing Now"):
+                try:
+                    raw_live_html, raw_enrolled_html, auto_enrolled = scrape_eregister_from_active_sso(
+                        st.session_state.portal_user
+                    )
+                    save_and_push_scraped_data(
+                        raw_live_html,
+                        raw_enrolled_html,
+                        auto_enrolled,
+                        st.session_state.portal_user,
+                    )
+                    st.rerun()
+                except SSOSessionExpiredError as exp_e:
+                    st.session_state.sync_notice = ("warning", f"⚠️ {exp_e}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Quick sync failed: {e}")
+
+        if st.button("Close Browser", use_container_width=True):
+            close_portal_session()
+            st.rerun()
+
     # --- PHASE 1: Fetch Captcha Session ---
-    if not st.session_state.waiting_for_captcha:
+    elif not st.session_state.waiting_for_captcha:
         if st.button("Login And Scrap Data from Portal", use_container_width=True):
             if os.path.exists("error_screenshot.png"):
                 os.remove("error_screenshot.png")
-                
+
             with st.spinner("Connecting to sso.iu.edu.sa"):
                 try:
                     init_browser_and_get_captcha()
@@ -751,26 +933,26 @@ with st.sidebar.container(border=True):
         if st.session_state.get("captcha_img_bytes"):
             try:
                 image_stream = io.BytesIO(st.session_state.captcha_img_bytes)
-                img = Image.open(image_stream).convert("RGB") 
+                img = Image.open(image_stream).convert("RGB")
                 inverted_img = ImageOps.invert(img)
                 rgba_img = inverted_img.convert("RGBA")
                 data = rgba_img.getdata()
-                
+
                 new_data = []
                 for item in data:
                     if item[0] < 50 and item[1] < 50 and item[2] < 50:
-                        new_data.append((255, 255, 255, 0)) 
+                        new_data.append((255, 255, 255, 0))
                     else:
-                        new_data.append(item) 
-                        
+                        new_data.append(item)
+
                 rgba_img.putdata(new_data)
                 buffered = io.BytesIO()
-                rgba_img.save(buffered, format="PNG") 
+                rgba_img.save(buffered, format="PNG")
                 captcha_b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                
-            except Exception as e:
+
+            except Exception:
                 captcha_b64 = base64.b64encode(st.session_state.captcha_img_bytes).decode("utf-8")
-                
+
             st.markdown(
                 f"""
                 <style>
@@ -779,11 +961,11 @@ with st.sidebar.container(border=True):
                     background-position: right 6px center !important;
                     background-size: 106px 34px !important;
                     background-repeat: no-repeat !important;
-                    padding-right: 120px !important; 
+                    padding-right: 120px !important;
                 }}
                 </style>
                 """,
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
 
         with st.form(key="login_form", clear_on_submit=False):
@@ -791,7 +973,7 @@ with st.sidebar.container(border=True):
             portal_pass = st.text_input("Pass", type="password", placeholder="Enter Password", label_visibility="collapsed")
             user_captcha = st.text_input("CAPTCHA", placeholder="Enter Captcha Code", max_chars=5, label_visibility="collapsed")
             submit_form = st.form_submit_button("Continue", type="primary", use_container_width=True)
-            
+
         if submit_form:
             if not portal_user or not portal_pass:
                 st.error("Please enter your Student ID and Password.")
@@ -800,52 +982,22 @@ with st.sidebar.container(border=True):
             else:
                 with st.spinner("Fetching Data From Portal"):
                     try:
-                        st.session_state.portal_user = portal_user
-                        st.session_state.portal_pass = portal_pass
-                        
-                        raw_live_html, raw_enrolled_html, auto_enrolled = submit_captcha_and_scrape(
-                            st.session_state.portal_user, 
-                            st.session_state.portal_pass, 
-                            user_captcha
+                        login_sso_with_captcha(portal_user, portal_pass, user_captcha)
+                        raw_live_html, raw_enrolled_html, auto_enrolled = scrape_eregister_from_active_sso(portal_user)
+                        save_and_push_scraped_data(
+                            raw_live_html,
+                            raw_enrolled_html,
+                            auto_enrolled,
+                            portal_user,
                         )
-
-                        # Guard: prevent overwriting data.html if no valid courses were scraped
-                        if parse_html_to_dataframe(raw_live_html).empty:
-                            raise Exception("Scraped table had no valid courses. Existing data.html was not overwritten.")
-
-                        st.session_state.live_html_data = raw_live_html
-                        st.session_state.auto_enrolled = auto_enrolled
-                        
-                        with open("data.html", "w", encoding="utf-8") as f:
-                            f.write(raw_live_html)
-
-                        enrolled_to_save = f"<!-- STUDENT_ID: {st.session_state.portal_user} -->\n{raw_enrolled_html}"
-                        with open("enrolled.html", "w", encoding="utf-8") as f:
-                            f.write(enrolled_to_save)
-                            
-                        if "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
-                            try:
-                                g = Github(st.secrets["GITHUB_TOKEN"])
-                                repo = g.get_repo(st.secrets["GITHUB_REPO"])
-                                push_to_github(repo, "data.html", raw_live_html, "Bot synced timetable <tbody>")
-                                push_to_github(repo, "enrolled.html", enrolled_to_save, "Bot synced enrolled classes <tbody>")
-                                st.success("✅ Synced and pushed both files to GitHub!")
-                            except Exception as github_e:
-                                st.warning(f"Saved locally, but GitHub push failed: {github_e}")
-                        else:
-                            st.success("✅ Saved locally (GitHub secrets not configured).")
-                        
-                        if os.path.exists("error_screenshot.png"):
-                            os.remove("error_screenshot.png")
-                            
-                        st.rerun() 
-                            
+                        st.rerun()
+                    except SSOSessionExpiredError as exp_e:
+                        st.error(f"Session expired: {exp_e}")
+                        st.stop()
                     except Exception as e:
                         st.error(f"Sync failed: {e}")
-                        if st.session_state.live_driver:
-                            st.session_state.live_driver.quit()
-                            st.session_state.live_driver = None
-                        st.session_state.waiting_for_captcha = False
+                        if not st.session_state.sso_logged_in:
+                            close_portal_session()
                         st.stop()
 
 # ==========================================
@@ -957,13 +1109,112 @@ if parsed_df.empty:
 # =========================================================================================================================
 # =========================================================================================================================
 # ==========================================
-# 9. PURE NATIVE STREAMLIT FILTERS (Checkboxes + Global Included/Excepted Hours)
+# 9. PURE NATIVE STREAMLIT FILTERS (Auto-Saved Across Devices via filters.json + GitHub)
 # ==========================================
+import json
+import threading
+
+FILTERS_FILE = "filters.json"
+
 for exp_key in ["exp_day", "exp_avail", "exp_halls", "exp_teachers"]:
     if exp_key not in st.session_state:
         st.session_state[exp_key] = False
 
-# Initialize preset checkboxes, global slot overrides, and per-day filter states once
+
+@st.cache_resource
+def _get_filter_sync_manager():
+    return {
+        "lock": threading.Lock(),
+        "push_lock": threading.Lock(),
+        "timer": None,
+        "last_json": None,
+        "boot_loaded": False,
+    }
+
+
+def _load_persisted_filters():
+    sync_mgr = _get_filter_sync_manager()
+
+    # On cold server start, pull the latest filters.json from GitHub if configured
+    if not sync_mgr["boot_loaded"]:
+        with sync_mgr["lock"]:
+            if not sync_mgr["boot_loaded"]:
+                if "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
+                    try:
+                        g = Github(st.secrets["GITHUB_TOKEN"])
+                        repo = g.get_repo(st.secrets["GITHUB_REPO"])
+                        remote_file = repo.get_contents(FILTERS_FILE)
+                        remote_text = remote_file.decoded_content.decode("utf-8")
+                        if remote_text.strip():
+                            with open(FILTERS_FILE, "w", encoding="utf-8") as f:
+                                f.write(remote_text)
+                    except Exception:
+                        pass
+                sync_mgr["boot_loaded"] = True
+
+    if os.path.exists(FILTERS_FILE):
+        try:
+            with open(FILTERS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _schedule_github_filter_push(json_str):
+    if "GITHUB_TOKEN" not in st.secrets or "GITHUB_REPO" not in st.secrets:
+        return
+
+    token = st.secrets["GITHUB_TOKEN"]
+    repo_name = st.secrets["GITHUB_REPO"]
+    sync_mgr = _get_filter_sync_manager()
+
+    def _bg_push(payload_text):
+        with sync_mgr["push_lock"]:
+            # Skip if a newer filter change has already superseded this payload
+            if payload_text != sync_mgr["last_json"]:
+                return
+            try:
+                g = Github(token)
+                repo = g.get_repo(repo_name)
+                push_to_github(repo, FILTERS_FILE, payload_text, "Auto-saved timetable filters")
+            except Exception:
+                pass
+
+    with sync_mgr["lock"]:
+        if sync_mgr["timer"] is not None:
+            sync_mgr["timer"].cancel()
+        timer = threading.Timer(3.0, _bg_push, args=(json_str,))
+        timer.daemon = True
+        sync_mgr["timer"] = timer
+        timer.start()
+
+
+# Restore saved filters once whenever a new browser session or device connects
+if not st.session_state.get("_filters_restored"):
+    st.session_state["_filters_restored"] = True
+    st.session_state["_filters_just_restored"] = True
+    saved_filters = _load_persisted_filters()
+
+    for k, val in saved_filters.items():
+        if k.startswith("slide_") or k == "prev_slide_2":
+            if isinstance(val, (list, tuple)) and len(val) == 2:
+                lo = max(8, min(17, int(val[0])))
+                hi = max(lo, min(17, int(val[1])))
+                st.session_state[k] = (lo, hi)
+        elif k.startswith(("preset_", "chk_", "avail_")):
+            st.session_state[k] = bool(val)
+        elif k in ("global_included", "global_exceptions"):
+            st.session_state[k] = str(val)
+        elif (
+            k in ("global_ban_halls", "global_req_halls", "global_ban_shubas", "global_req_shubas")
+            or k.startswith(("ban_", "req_"))
+        ):
+            if isinstance(val, list):
+                st.session_state[k] = [str(x) for x in val]
+
+# Initialize remaining default filter states (only if not already restored)
 for preset_key in [
     "preset_all",
     "preset_morning",
@@ -988,6 +1239,13 @@ for d_init in range(1, 6):
 if "prev_slide_2" not in st.session_state:
     st.session_state["prev_slide_2"] = (8, 12)
 
+if "avail_opened" not in st.session_state:
+    st.session_state["avail_opened"] = True
+if "avail_enrolled" not in st.session_state:
+    st.session_state["avail_enrolled"] = True
+if "avail_closed" not in st.session_state:
+    st.session_state["avail_closed"] = False
+
 
 def parse_day_hour_slots(slot_str):
     """
@@ -1000,7 +1258,6 @@ def parse_day_hour_slots(slot_str):
     arabic_to_western = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
     cleaned = str(slot_str).translate(arabic_to_western)
     cleaned = cleaned.replace("–", "-").replace("—", "-")
-    # Strip minute parts (e.g., 2-10:00 -> 2-10)
     cleaned = re.sub(r":\d+", "", cleaned)
 
     slots = set()
@@ -1260,10 +1517,10 @@ with st.sidebar.expander("⚙️ Filter By Availability", expanded=st.session_st
                         enrolled_ids.append(sh)
 
     if "STATUS" in raw_df.columns:
-        show_opened = st.checkbox("Opened", value=True)
-        show_enrolled = st.checkbox("Enrolled", value=True)
-        show_closed = st.checkbox("Closed", value=False)
-        
+        show_opened = st.checkbox("Opened", key="avail_opened")
+        show_enrolled = st.checkbox("Enrolled", key="avail_enrolled")
+        show_closed = st.checkbox("Closed", key="avail_closed")
+
         closed_mask = valid_blocks_df["STATUS"].astype(str).str.contains("مغلقة", na=False)
         is_enrolled_mask = valid_blocks_df["ID"].astype(str).isin(enrolled_ids) if enrolled_ids else pd.Series(False, index=valid_blocks_df.index)
 
@@ -1295,18 +1552,34 @@ with st.sidebar.expander("⚙️ Filter By Hall & IDs", expanded=st.session_stat
         [str(s) for s in raw_df["ID"].dropna().astype(str).unique() if s.strip()]
     )
 
+    if "global_ban_halls" in st.session_state:
+        st.session_state["global_ban_halls"] = [
+            h for h in st.session_state["global_ban_halls"] if h in all_halls
+        ]
     banned_halls = st.multiselect(
         "Ban Halls", options=all_halls, key="global_ban_halls"
     )
     remaining_halls = [h for h in all_halls if h not in banned_halls]
+    if "global_req_halls" in st.session_state:
+        st.session_state["global_req_halls"] = [
+            h for h in st.session_state["global_req_halls"] if h in remaining_halls
+        ]
     required_halls = st.multiselect(
         "Require Halls", options=remaining_halls, key="global_req_halls"
     )
 
+    if "global_ban_shubas" in st.session_state:
+        st.session_state["global_ban_shubas"] = [
+            s for s in st.session_state["global_ban_shubas"] if s in all_shubas
+        ]
     banned_shubas = st.multiselect(
         "Ban Shubas (IDs)", options=all_shubas, key="global_ban_shubas"
     )
     remaining_shubas = [s for s in all_shubas if s not in banned_shubas]
+    if "global_req_shubas" in st.session_state:
+        st.session_state["global_req_shubas"] = [
+            s for s in st.session_state["global_req_shubas"] if s in remaining_shubas
+        ]
     required_shubas = st.multiselect(
         "Require Shubas (IDs)", options=remaining_shubas, key="global_req_shubas"
     )
@@ -1329,13 +1602,14 @@ if required_shubas:
         valid_blocks_df["ID"].astype(str).isin(required_shubas)
     ]
 
+
 # ==========================================
 # 11. SUBJECT-SPECIFIC TEACHER RULES
 # ==========================================
 with st.sidebar.expander("⚙️ Filter By teachers", expanded=st.session_state["exp_teachers"]):
     all_subjects = [str(c) for c in raw_df["CODE"].dropna().drop_duplicates().astype(str)]
     subject_rules = {}
-    
+
     if not all_subjects:
         st.markdown("<p style='color: #888888; font-size: 14px;'>No subjects available to filter.</p>", unsafe_allow_html=True)
 
@@ -1345,17 +1619,27 @@ with st.sidebar.expander("⚙️ Filter By teachers", expanded=st.session_state[
 
         with st.container(border=True):
             st.markdown(f"<div dir='rtl' style='font-size: 14px; font-weight: bold; margin-bottom: 4px; color: #ffffff; text-align: right;'>📚 {subj_name}</div>", unsafe_allow_html=True)
-            
+
             teachers_for_subj = sorted(
                 raw_df[raw_df["CODE"].astype(str) == subj]["TEACHER"].astype(str).unique()
             )
 
+            ban_key = f"ban_{subj}"
+            req_key = f"req_{subj}"
+            if ban_key in st.session_state:
+                st.session_state[ban_key] = [
+                    t for t in st.session_state[ban_key] if t in teachers_for_subj
+                ]
             banned_t = st.multiselect(
-                "Ban Teachers", options=teachers_for_subj, key=f"ban_{subj}"
+                "Ban Teachers", options=teachers_for_subj, key=ban_key
             )
             remaining_t = [t for t in teachers_for_subj if t not in banned_t]
+            if req_key in st.session_state:
+                st.session_state[req_key] = [
+                    t for t in st.session_state[req_key] if t in remaining_t
+                ]
             required_t = st.multiselect(
-                "Require Teacher", options=remaining_t, key=f"req_{subj}"
+                "Require Teacher", options=remaining_t, key=req_key
             )
 
             subject_rules[subj] = {"ban": banned_t, "require": required_t}
@@ -1376,6 +1660,106 @@ for subj, rules in subject_rules.items():
                 & (~valid_blocks_df["TEACHER"].isin(rules["require"]))
             )
         ]
+
+
+def _reset_all_filters_callback(subjects_list):
+    for k in [
+        "preset_all",
+        "preset_morning",
+        "preset_evening",
+        "preset_except_mon",
+        "preset_only_mon",
+    ]:
+        st.session_state[k] = False
+    st.session_state["global_included"] = ""
+    st.session_state["global_exceptions"] = ""
+    for d in range(1, 6):
+        st.session_state[f"chk_{d}"] = True
+        st.session_state[f"slide_{d}"] = (8, 12)
+    st.session_state["prev_slide_2"] = (8, 12)
+    st.session_state["avail_opened"] = True
+    st.session_state["avail_enrolled"] = True
+    st.session_state["avail_closed"] = False
+    for k in [
+        "global_ban_halls",
+        "global_req_halls",
+        "global_ban_shubas",
+        "global_req_shubas",
+    ]:
+        st.session_state[k] = []
+    for subj in subjects_list:
+        st.session_state[f"ban_{subj}"] = []
+        st.session_state[f"req_{subj}"] = []
+
+
+st.sidebar.button(
+    "🔄 Reset All Filters",
+    use_container_width=True,
+    on_click=_reset_all_filters_callback,
+    args=(all_subjects,),
+)
+
+
+def save_filters_persistently(subjects_list):
+    keys_to_save = [
+        "preset_all",
+        "preset_morning",
+        "preset_evening",
+        "preset_except_mon",
+        "preset_only_mon",
+        "global_included",
+        "global_exceptions",
+        "prev_slide_2",
+        "avail_opened",
+        "avail_enrolled",
+        "avail_closed",
+        "global_ban_halls",
+        "global_req_halls",
+        "global_ban_shubas",
+        "global_req_shubas",
+    ]
+    for d in range(1, 6):
+        keys_to_save.append(f"chk_{d}")
+        keys_to_save.append(f"slide_{d}")
+
+    payload = {}
+    for k in keys_to_save:
+        val = st.session_state.get(k)
+        if isinstance(val, tuple):
+            val = list(val)
+        payload[k] = val
+
+    for subj in subjects_list:
+        for prefix in ("ban_", "req_"):
+            k = f"{prefix}{subj}"
+            cur = st.session_state.get(k, [])
+            if cur:
+                payload[k] = list(cur)
+
+    json_str = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    sync_mgr = _get_filter_sync_manager()
+
+    # Do not trigger a write/push right after restoring from disk/GitHub on page open
+    if st.session_state.get("_filters_just_restored"):
+        st.session_state["_filters_just_restored"] = False
+        if sync_mgr["last_json"] is None:
+            sync_mgr["last_json"] = json_str
+        return
+
+    if json_str == sync_mgr["last_json"]:
+        return
+
+    with sync_mgr["lock"]:
+        sync_mgr["last_json"] = json_str
+        try:
+            with open(FILTERS_FILE, "w", encoding="utf-8") as f:
+                f.write(json_str)
+        except Exception:
+            pass
+
+    _schedule_github_filter_push(json_str)
+
+save_filters_persistently(all_subjects)
 
 # ==========================================
 # 11B. SIDEBAR - COPY TEACHERS LIST
