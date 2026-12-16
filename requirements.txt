@@ -1,0 +1,13 @@
+streamlit
+pandas
+beautifulsoup4
+arabic-reshaper
+python-bidi
+matplotlib
+openpyxl
+selenium
+Pillow
+PyGithub
+streamlit
+arabic-reshaper
+python-bidi
