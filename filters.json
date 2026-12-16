@@ -13,7 +13,8 @@
   "global_included": "",
   "global_req_halls": [
     "SHR 424",
-    "SHR 222"
+    "SHR 222",
+    "SHR 230"
   ],
   "global_req_shubas": [],
   "preset_all": false,
